@@ -23,7 +23,14 @@ const server = http.createServer(app);
 const PORT = process.env.PORT || 5000;
 
 app.use(cors());
-app.use(express.json());
+// Capture raw body for exact Razorpay webhook HMAC verification
+app.use(
+  express.json({
+    verify: (req, _res, buf) => {
+      req.rawBody = buf;
+    },
+  })
+);
 
 const io = new Server(server, {
   cors: {
@@ -39,7 +46,6 @@ const io = new Server(server, {
 const transitRoutes = new Map();
 const activeTrips = new Map();
 const passengerCrowdBeacons = new Map();
-const issuedDigitalTickets = new Map();
 let recentAnnouncements = [];
 
 const KNOWN_DIVERSION_PROFILES = {
@@ -116,6 +122,9 @@ function consumeRateLimitToken(socketId) {
 
 const AUTH_SECRET = process.env.AUTH_SECRET || 'vijayapura-smart-bus-hmac-secret-2026';
 const ADMIN_API_KEY = process.env.ADMIN_API_KEY || 'KKRTC_VJP_ADMIN_2026';
+const RAZORPAY_KEY_ID = process.env.RAZORPAY_KEY_ID || '';
+const RAZORPAY_KEY_SECRET = process.env.RAZORPAY_KEY_SECRET || '';
+const RAZORPAY_WEBHOOK_SECRET = process.env.RAZORPAY_WEBHOOK_SECRET || '';
 
 function issueConductorToken(callSign) {
   const payload = {
@@ -150,7 +159,7 @@ function verifyConductorToken(token, expectedCallSign = null) {
 function requireConductorAuth(req, res, next) {
   const authHeader = req.headers.authorization || '';
   const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
-  const targetCallSign = req.body?.callSign || null;
+  const targetCallSign = req.body?.callSign || req.params?.busId || null;
 
   const verified = verifyConductorToken(bearerToken, targetCallSign);
   if (!verified) {
@@ -382,7 +391,6 @@ async function hydrateTransitGraphFromCloud() {
         currentLat: Number(row.current_lat),
         currentLng: Number(row.current_lng),
         speed: Number(row.speed_kmh || 0),
-        crowdLevel: row.crowd_level || 'SEATS',
         status: 'ACTIVE',
         hasReachedOrigin: true,
         isDetourActive: false,
@@ -421,9 +429,9 @@ async function syncTripSnapshotToCloud(trip, force = false) {
     await pool.query(
       `INSERT INTO active_trips (
         call_sign, corridor_id, direction, current_lat, current_lng,
-        current_stop_index, continuous_progress, speed_kmh, crowd_level, status, updated_at
+        current_stop_index, continuous_progress, speed_kmh, status, updated_at
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'ACTIVE', NOW())
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'ACTIVE', NOW())
       ON CONFLICT (call_sign) DO UPDATE SET
         corridor_id = EXCLUDED.corridor_id,
         direction = EXCLUDED.direction,
@@ -432,7 +440,6 @@ async function syncTripSnapshotToCloud(trip, force = false) {
         current_stop_index = EXCLUDED.current_stop_index,
         continuous_progress = EXCLUDED.continuous_progress,
         speed_kmh = EXCLUDED.speed_kmh,
-        crowd_level = EXCLUDED.crowd_level,
         status = 'ACTIVE',
         updated_at = NOW()`,
       [
@@ -444,7 +451,6 @@ async function syncTripSnapshotToCloud(trip, force = false) {
         trip.currentStopIndex,
         trip.continuousProgress,
         trip.speed,
-        trip.crowdLevel,
       ]
     );
   } catch (err) {
@@ -650,7 +656,6 @@ app.post('/api/conductors/login', async (req, res) => {
         ? {
             corridorId: existingTrip.corridorId,
             direction: existingTrip.direction,
-            crowdLevel: existingTrip.crowdLevel,
           }
         : null,
     });
@@ -664,7 +669,7 @@ app.post('/api/conductors/login', async (req, res) => {
 // 4. TRIP LIFECYCLE & METADATA APIS
 // ================================================================
 
-app.get('/health', (req, res) => {
+app.get('/health', (_req, res) => {
   res.json({ status: 'OK', uptimeSeconds: Math.floor((Date.now() - networkMetrics.serverStartedAt) / 1000) });
 });
 
@@ -695,7 +700,7 @@ app.post('/api/trips/stop', requireConductorAuth, async (req, res) => {
   }
 });
 
-app.get('/api/network/metrics', (req, res) => {
+app.get('/api/network/metrics', (_req, res) => {
   const transportBreakdown = { websocket: 0, polling: 0 };
   io.sockets.sockets.forEach((s) => {
     const t = s.conn?.transport?.name || 'unknown';
@@ -733,7 +738,7 @@ app.get('/api/network/metrics', (req, res) => {
   });
 });
 
-app.get('/api/ml/status', async (req, res) => {
+app.get('/api/ml/status', async (_req, res) => {
   try {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 3000);
@@ -762,18 +767,29 @@ app.get('/api/ml/export-logs', async (req, res) => {
   }
 });
 
-app.get('/api/corridors', (req, res) => {
+// FIXED: Returns stopDetails (id, name, lat, lng) + real road polylines for OpenStreetMap
+// while keeping `stops` as string[] so StartTripScreen/ChangeTripScreen stay compatible.
+app.get('/api/corridors', (_req, res) => {
   const corridors = Array.from(transitRoutes.values()).map((r) => ({
+    id: r.corridorId,
     corridorId: r.corridorId,
     corridorName: r.corridorName,
     terminalA: r.terminalA,
     terminalB: r.terminalB,
     stops: r.forwardStops.map((s) => s.name),
+    stopDetails: r.forwardStops.map((s) => ({
+      id: s.id,
+      name: s.name,
+      lat: s.lat,
+      lng: s.lng,
+    })),
+    forwardPolyline: r.forwardPolyline.map((p) => ({ lat: p.lat, lng: p.lng })),
+    returnPolyline: r.returnPolyline.map((p) => ({ lat: p.lat, lng: p.lng })),
   }));
   return res.json({ corridors });
 });
 
-app.get('/api/stops', (req, res) => {
+app.get('/api/stops', (_req, res) => {
   const uniqueStops = new Set();
   transitRoutes.forEach((route) => {
     route.forwardStops.forEach((s) => uniqueStops.add(s.name));
@@ -906,25 +922,6 @@ app.post('/api/admin/import-survey', async (req, res) => {
     });
   }
 
-  const invalidStop = stops.find(
-    (stop) =>
-      !stop ||
-      typeof stop.name !== 'string' ||
-      !stop.name.trim() ||
-      !Number.isFinite(Number(stop.lat)) ||
-      !Number.isFinite(Number(stop.lng)) ||
-      Number(stop.lat) < -90 ||
-      Number(stop.lat) > 90 ||
-      Number(stop.lng) < -180 ||
-      Number(stop.lng) > 180
-  );
-  if (invalidStop) {
-    return res.status(400).json({
-      success: false,
-      error: 'Each stop must have a name, latitude, and longitude.',
-    });
-  }
-
   const cleanCorridorId = corridorId.trim().toUpperCase().replace(/\s+/g, '_');
   const terminalA = stops[0].name.trim();
   const terminalB = stops[stops.length - 1].name.trim();
@@ -1024,102 +1021,448 @@ app.post('/api/admin/import-survey', async (req, res) => {
 });
 
 // ================================================================
-// 5C. RUSH-HOUR DIGITAL TICKETING & STUDENT PASS VERIFICATION
+// 5C. PERSISTENT DIGITAL TICKETING & RAZORPAY VERIFICATION
 // ================================================================
 
-app.post('/api/tickets/issue', createHttpRateLimiter(20, 60 * 1000), (req, res) => {
-  const { callSign, pickupStop, destinationStop, distanceMeters = 2000 } = req.body || {};
-  if (!callSign || !pickupStop || !destinationStop) {
-    return res.status(400).json({ success: false, error: 'Bus ID, pickup stop, and destination stop are required.' });
+function generateTicketNumber() {
+  const num = crypto.randomInt(100000, 999999);
+  return `VJP-${Date.now().toString().slice(-4)}-${num}`;
+}
+
+async function emitActiveTicketsForBus(busId) {
+  try {
+    const res = await pool.query(
+      `SELECT ticket_number, bus_id, corridor_id, from_stop_name, to_stop_name,
+              from_stop_index, to_stop_index, distance_km, passenger_count,
+              unit_fare_inr, total_fare_inr, status, verified_at,
+              destination_reached_at, expires_at, created_at
+       FROM digital_tickets
+       WHERE bus_id = $1 AND status IN ('ACTIVE', 'VERIFIED') AND expires_at > NOW()
+       ORDER BY created_at DESC`,
+      [busId]
+    );
+    io.emit('bus:tickets_updated', { busId, tickets: res.rows });
+  } catch (err) {
+    console.error('[TICKET EMIT ERROR]', err.message);
+  }
+}
+
+async function buildTicketQuote({ busId, corridorId, fromStopName, toStopName, passengerCount = 1 }) {
+  const count = Math.min(5, Math.max(1, parseInt(passengerCount, 10) || 1));
+  const trip = activeTrips.get(busId);
+  const resolvedCorridorId = trip?.corridorId || corridorId;
+  const route = transitRoutes.get(resolvedCorridorId);
+
+  if (!route) {
+    return { errorStatus: 404, error: 'Route not found for this bus.' };
   }
 
-  const km = Math.max(0.5, Number(distanceMeters) / 1000);
-  const fareInr = Math.min(35, Math.max(10, 10 + Math.floor(km / 2) * 5));
-  const code = crypto.randomBytes(3).toString('hex').toUpperCase();
-  const issuedAt = Date.now();
-  const expiresAt = issuedAt + 90 * 60 * 1000;
+  const orderedStops = trip?.direction === 'RETURN' ? route.returnStops : route.forwardStops;
+  const fromIdx = orderedStops.findIndex((s) => normStop(s.name) === normStop(fromStopName));
+  const toIdx = orderedStops.findIndex((s) => normStop(s.name) === normStop(toStopName));
 
-  const rawPayload = `${code}|${callSign}|${pickupStop}|${destinationStop}|${fareInr}|${expiresAt}`;
-  const signature = crypto
-    .createHmac('sha256', AUTH_SECRET)
-    .update(rawPayload)
-    .digest('hex')
-    .slice(0, 12)
-    .toUpperCase();
+  if (fromIdx === -1 || toIdx === -1) {
+    return { errorStatus: 400, error: 'Selected stops do not belong to this bus route.' };
+  }
+  if (fromIdx >= toIdx) {
+    return { errorStatus: 400, error: 'Destination stop must come after the source stop on this trip.' };
+  }
 
-  const ticket = {
-    code,
-    signature,
-    callSign,
-    pickupStop,
-    destinationStop,
-    fareInr,
-    issuedAt,
-    expiresAt,
-    verified: false,
+  // Stop-crossed & approaching destination validation
+  let approachingWarning = null;
+  if (trip) {
+    if (trip.continuousProgress >= toIdx + 0.15) {
+      return {
+        errorStatus: 400,
+        code: 'DESTINATION_PASSED',
+        error: `Invalid destination stop: ${busId} has already passed ${orderedStops[toIdx].name}.`,
+      };
+    }
+    const stopsAway = toIdx - trip.continuousProgress;
+    if (stopsAway <= 1.25) {
+      approachingWarning = `${busId} is very close to ${orderedStops[toIdx].name}. Please complete your ticket quickly.`;
+    }
+  }
+
+  const fromStop = orderedStops[fromIdx];
+  const toStop = orderedStops[toIdx];
+
+  const fareRes = await pool.query(
+    `SELECT distance_km, fare_inr FROM fare_matrix
+     WHERE corridor_id = $1 AND from_stop_id = $2 AND to_stop_id = $3
+     LIMIT 1`,
+    [resolvedCorridorId, fromStop.id, toStop.id]
+  );
+
+  let distanceKm = 0;
+  let unitFareInr = 10;
+
+  if (fareRes.rows.length > 0) {
+    distanceKm = Number(fareRes.rows[0].distance_km);
+    unitFareInr = Number(fareRes.rows[0].fare_inr);
+  } else {
+    // Fallback if exact stage pair isn't defined yet in fare_matrix
+    let totalMeters = 0;
+    for (let i = fromIdx; i < toIdx; i++) {
+      totalMeters += calculateHaversineDistance(
+        orderedStops[i].lat,
+        orderedStops[i].lng,
+        orderedStops[i + 1].lat,
+        orderedStops[i + 1].lng
+      );
+    }
+    distanceKm = Number((totalMeters / 1000).toFixed(2));
+    unitFareInr = Math.min(35, Math.max(10, 10 + Math.floor(Math.max(0, toIdx - fromIdx - 2)) * 5));
+  }
+
+  return {
+    busId,
+    corridorId: resolvedCorridorId,
+    corridorName: route.corridorName,
+    direction: trip?.direction || 'FORWARD',
+    fromStopName: fromStop.name,
+    toStopName: toStop.name,
+    fromStopIndex: fromIdx,
+    toStopIndex: toIdx,
+    distanceKm,
+    passengerCount: count,
+    unitFareInr,
+    totalFareInr: unitFareInr * count,
+    approachingWarning,
   };
-  issuedDigitalTickets.set(code, ticket);
+}
 
-  return res.json({ success: true, ticket });
+app.post('/api/tickets/quote', async (req, res) => {
+  const { busId, corridorId, fromStopName, toStopName, passengerCount = 1 } = req.body || {};
+  if (!busId || !fromStopName || !toStopName) {
+    return res.status(400).json({ success: false, error: 'busId, fromStopName, and toStopName are required.' });
+  }
+
+  try {
+    const quote = await buildTicketQuote({ busId, corridorId, fromStopName, toStopName, passengerCount });
+    if (quote.error) {
+      return res.status(quote.errorStatus || 400).json({
+        success: false,
+        code: quote.code || 'QUOTE_ERROR',
+        error: quote.error,
+      });
+    }
+    return res.json({ success: true, quote });
+  } catch (err) {
+    console.error('[TICKET QUOTE ERROR]', err.message);
+    return res.status(500).json({ success: false, error: 'Could not calculate ticket fare.' });
+  }
 });
 
-app.post('/api/tickets/verify', requireConductorAuth, (req, res) => {
-  const { callSign, codeOrPassId } = req.body || {};
-  if (!codeOrPassId || typeof codeOrPassId !== 'string') {
-    return res.status(400).json({ success: false, error: 'Ticket code or Student Pass ID is required.' });
+app.post('/api/payments/razorpay/create-order', createHttpRateLimiter(20, 60 * 1000), async (req, res) => {
+  if (!RAZORPAY_KEY_ID || !RAZORPAY_KEY_SECRET) {
+    return res.status(503).json({
+      success: false,
+      error: 'Razorpay credentials are not configured on the server yet.',
+    });
   }
 
-  const cleanInput = codeOrPassId.trim().toUpperCase();
-
-  if (cleanInput.startsWith('STU-') || cleanInput.startsWith('PASS-')) {
-    if (cleanInput.length < 7) {
-      return res.status(400).json({ success: false, valid: false, error: 'Invalid Student Pass ID format.' });
+  const { busId, corridorId, fromStopName, toStopName, passengerCount = 1 } = req.body || {};
+  try {
+    const quote = await buildTicketQuote({ busId, corridorId, fromStopName, toStopName, passengerCount });
+    if (quote.error) {
+      return res.status(quote.errorStatus || 400).json({
+        success: false,
+        code: quote.code || 'QUOTE_ERROR',
+        error: quote.error,
+      });
     }
+
+    const amountPaise = quote.totalFareInr * 100;
+    const authHeader = Buffer.from(`${RAZORPAY_KEY_ID}:${RAZORPAY_KEY_SECRET}`).toString('base64');
+
+    const rzpResp = await fetch('https://api.razorpay.com/v1/orders', {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${authHeader}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        amount: amountPaise,
+        currency: 'INR',
+        receipt: `rcpt_${Date.now()}`,
+        notes: {
+          busId: quote.busId,
+          corridorId: quote.corridorId,
+          fromStopName: quote.fromStopName,
+          toStopName: quote.toStopName,
+          fromStopIndex: String(quote.fromStopIndex),
+          toStopIndex: String(quote.toStopIndex),
+          distanceKm: String(quote.distanceKm),
+          passengerCount: String(quote.passengerCount),
+          unitFareInr: String(quote.unitFareInr),
+          totalFareInr: String(quote.totalFareInr),
+        },
+      }),
+    });
+
+    const order = await rzpResp.json();
+    if (!rzpResp.ok || !order.id) {
+      console.error('[RAZORPAY ORDER ERROR]', order);
+      return res.status(502).json({ success: false, error: 'Failed to create Razorpay payment order.' });
+    }
+
     return res.json({
       success: true,
-      valid: true,
-      type: 'STUDENT_PASS',
-      passId: cleanInput,
-      message: `Valid KKRTC Student Pass (${cleanInput}) — Zero Fare`,
+      keyId: RAZORPAY_KEY_ID,
+      orderId: order.id,
+      amountPaise,
+      currency: 'INR',
+      quote,
     });
+  } catch (err) {
+    console.error('[CREATE ORDER ERROR]', err.message);
+    return res.status(500).json({ success: false, error: 'Could not initiate payment.' });
+  }
+});
+
+app.post('/api/payments/razorpay/verify', async (req, res) => {
+  const {
+    razorpay_order_id,
+    razorpay_payment_id,
+    razorpay_signature,
+    quote,
+  } = req.body || {};
+
+  if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature || !quote) {
+    return res.status(400).json({ success: false, error: 'Missing payment verification fields.' });
   }
 
-  const ticket = issuedDigitalTickets.get(cleanInput);
-  if (!ticket) {
-    return res.status(404).json({ success: false, valid: false, error: 'Ticket code not found.' });
+  try {
+    const expectedSig = crypto
+      .createHmac('sha256', RAZORPAY_KEY_SECRET)
+      .update(`${razorpay_order_id}|${razorpay_payment_id}`)
+      .digest('hex');
+
+    if (expectedSig !== razorpay_signature) {
+      return res.status(400).json({ success: false, error: 'Invalid payment signature.' });
+    }
+
+    // Idempotent insert: return existing ticket if webhook already created it
+    const existing = await pool.query(
+      'SELECT * FROM digital_tickets WHERE razorpay_order_id = $1 LIMIT 1',
+      [razorpay_order_id]
+    );
+    if (existing.rows.length > 0) {
+      return res.json({ success: true, ticket: existing.rows[0] });
+    }
+
+    const ticketNumber = generateTicketNumber();
+    const expiresAt = new Date(Date.now() + 90 * 60 * 1000); // Hard 90-minute server-side fallback cap
+
+    const ins = await pool.query(
+      `INSERT INTO digital_tickets (
+        ticket_number, bus_id, corridor_id, from_stop_name, to_stop_name,
+        from_stop_index, to_stop_index, distance_km, passenger_count,
+        unit_fare_inr, total_fare_inr, razorpay_order_id, razorpay_payment_id,
+        status, expires_at
+      )
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'ACTIVE',$14)
+      RETURNING *`,
+      [
+        ticketNumber,
+        quote.busId,
+        quote.corridorId,
+        quote.fromStopName,
+        quote.toStopName,
+        quote.fromStopIndex,
+        quote.toStopIndex,
+        quote.distanceKm,
+        quote.passengerCount,
+        quote.unitFareInr,
+        quote.totalFareInr,
+        razorpay_order_id,
+        razorpay_payment_id,
+        expiresAt,
+      ]
+    );
+
+    const ticket = ins.rows[0];
+    await emitActiveTicketsForBus(ticket.bus_id);
+
+    return res.json({ success: true, ticket });
+  } catch (err) {
+    console.error('[PAYMENT VERIFY ERROR]', err.message);
+    return res.status(500).json({ success: false, error: 'Could not finalize digital ticket.' });
   }
-  if (callSign && ticket.callSign !== callSign) {
-    return res.status(400).json({
-      success: false,
-      valid: false,
-      error: `Ticket belongs to ${ticket.callSign}, not ${callSign}.`,
-    });
-  }
-  if (Date.now() > ticket.expiresAt) {
-    return res.status(400).json({ success: false, valid: false, error: 'Ticket has expired.' });
-  }
-  if (ticket.verified) {
-    return res.status(409).json({
-      success: false,
-      valid: false,
-      error: `Ticket ${cleanInput} was ALREADY verified!`,
-    });
+});
+
+// Razorpay server-to-server webhook (backup verification if passenger closes app right after paying)
+app.post('/api/payments/razorpay/webhook', async (req, res) => {
+  if (!RAZORPAY_WEBHOOK_SECRET) {
+    return res.status(200).json({ received: true, skipped: 'Webhook secret not configured' });
   }
 
-  ticket.verified = true;
-  ticket.verifiedAt = Date.now();
+  const signature = req.headers['x-razorpay-signature'];
+  const expected = crypto
+    .createHmac('sha256', RAZORPAY_WEBHOOK_SECRET)
+    .update(req.rawBody || Buffer.from(''))
+    .digest('hex');
 
-  return res.json({
-    success: true,
-    valid: true,
-    type: 'DIGITAL_TICKET',
-    ticket,
-    message: `PAID ₹${ticket.fareInr} • ${ticket.pickupStop} ➔ ${ticket.destinationStop}`,
-  });
+  if (!signature || signature !== expected) {
+    return res.status(400).json({ error: 'Invalid webhook signature' });
+  }
+
+  try {
+    const event = req.body;
+    if (event?.event === 'payment.captured') {
+      const payment = event.payload?.payment?.entity;
+      const orderId = payment?.order_id;
+      const paymentId = payment?.id;
+      const notes = payment?.notes || {};
+
+      if (orderId && paymentId && notes.busId) {
+        const exists = await pool.query(
+          'SELECT id FROM digital_tickets WHERE razorpay_order_id = $1 LIMIT 1',
+          [orderId]
+        );
+        if (exists.rows.length === 0) {
+          const ticketNumber = generateTicketNumber();
+          const expiresAt = new Date(Date.now() + 90 * 60 * 1000);
+          await pool.query(
+            `INSERT INTO digital_tickets (
+              ticket_number, bus_id, corridor_id, from_stop_name, to_stop_name,
+              from_stop_index, to_stop_index, distance_km, passenger_count,
+              unit_fare_inr, total_fare_inr, razorpay_order_id, razorpay_payment_id,
+              status, expires_at
+            )
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'ACTIVE',$14)`,
+            [
+              ticketNumber,
+              notes.busId,
+              notes.corridorId,
+              notes.fromStopName,
+              notes.toStopName,
+              parseInt(notes.fromStopIndex || '0', 10),
+              parseInt(notes.toStopIndex || '1', 10),
+              parseFloat(notes.distanceKm || '0'),
+              parseInt(notes.passengerCount || '1', 10),
+              parseInt(notes.unitFareInr || '10', 10),
+              parseInt(notes.totalFareInr || '10', 10),
+              orderId,
+              paymentId,
+              expiresAt,
+            ]
+          );
+          await emitActiveTicketsForBus(notes.busId);
+        }
+      }
+    }
+    return res.status(200).json({ received: true });
+  } catch (err) {
+    console.error('[WEBHOOK ERROR]', err.message);
+    return res.status(500).json({ error: 'Webhook processing error' });
+  }
+});
+
+// Dynamic list of active tickets under a conductor's bus_id
+app.get('/api/tickets/bus/:busId', requireConductorAuth, async (req, res) => {
+  const { busId } = req.params;
+  try {
+    const result = await pool.query(
+      `SELECT ticket_number, bus_id, corridor_id, from_stop_name, to_stop_name,
+              from_stop_index, to_stop_index, distance_km, passenger_count,
+              unit_fare_inr, total_fare_inr, status, verified_at,
+              destination_reached_at, expires_at, created_at
+       FROM digital_tickets
+       WHERE bus_id = $1 AND status IN ('ACTIVE', 'VERIFIED') AND expires_at > NOW()
+       ORDER BY created_at DESC`,
+      [busId]
+    );
+    return res.json({ success: true, tickets: result.rows });
+  } catch (err) {
+    console.error('[FETCH BUS TICKETS ERROR]', err.message);
+    return res.status(500).json({ success: false, error: 'Could not load bus tickets.' });
+  }
+});
+
+// Passenger app state restore for locked active ticket
+app.get('/api/tickets/:ticketNumber', async (req, res) => {
+  const { ticketNumber } = req.params;
+  try {
+    const result = await pool.query(
+      `SELECT * FROM digital_tickets WHERE ticket_number = $1 LIMIT 1`,
+      [ticketNumber]
+    );
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, error: 'Ticket not found.' });
+    }
+    const ticket = result.rows[0];
+    const isExpired = ticket.status === 'EXPIRED' || new Date(ticket.expires_at).getTime() <= Date.now();
+    return res.json({ success: true, ticket, isExpired });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: 'Could not load ticket.' });
+  }
+});
+
+// Conductor verifies a ticket in the dynamic list
+app.post('/api/tickets/:ticketNumber/verify', requireConductorAuth, async (req, res) => {
+  const { ticketNumber } = req.params;
+  const { callSign } = req.body || {};
+
+  try {
+    const check = await pool.query(
+      'SELECT * FROM digital_tickets WHERE ticket_number = $1 LIMIT 1',
+      [ticketNumber]
+    );
+    if (check.rows.length === 0) {
+      return res.status(404).json({ success: false, error: 'Ticket not found.' });
+    }
+
+    const ticket = check.rows[0];
+    if (callSign && ticket.bus_id !== callSign) {
+      return res.status(403).json({ success: false, error: `Ticket belongs to ${ticket.bus_id}.` });
+    }
+    if (ticket.status === 'EXPIRED' || new Date(ticket.expires_at).getTime() <= Date.now()) {
+      return res.status(400).json({ success: false, error: 'Ticket has expired.' });
+    }
+
+    const updated = await pool.query(
+      `UPDATE digital_tickets
+       SET status = 'VERIFIED', verified_at = NOW()
+       WHERE ticket_number = $1
+       RETURNING *`,
+      [ticketNumber]
+    );
+
+    io.emit('bus:ticket_verified', { ticketNumber, busId: ticket.bus_id });
+    await emitActiveTicketsForBus(ticket.bus_id);
+
+    return res.json({ success: true, ticket: updated.rows[0] });
+  } catch (err) {
+    console.error('[VERIFY TICKET ERROR]', err.message);
+    return res.status(500).json({ success: false, error: 'Could not verify ticket.' });
+  }
+});
+
+// Passenger safety action: End Ticket / Unlock App
+app.post('/api/tickets/:ticketNumber/end', async (req, res) => {
+  const { ticketNumber } = req.params;
+  try {
+    const updated = await pool.query(
+      `UPDATE digital_tickets
+       SET status = 'EXPIRED', expires_at = NOW()
+       WHERE ticket_number = $1
+       RETURNING bus_id, ticket_number`,
+      [ticketNumber]
+    );
+    if (updated.rows.length > 0) {
+      await emitActiveTicketsForBus(updated.rows[0].bus_id);
+    }
+    return res.json({ success: true });
+  } catch (err) {
+    console.error('[END TICKET ERROR]', err.message);
+    return res.status(500).json({ success: false, error: 'Could not end ticket.' });
+  }
 });
 
 // ================================================================
-// 6. 3-TIER INTELLIGENT PASSENGER SEARCH ENGINE
+// 6. PASSENGER SEARCH ENGINE (INCOMING DIRECT BUSES)
 // ================================================================
 
 app.get('/api/search', async (req, res) => {
@@ -1137,7 +1480,6 @@ app.get('/api/search', async (req, res) => {
   }
 
   const directIncomingBuses = [];
-  const recentlyPassedBuses = [];
 
   for (const route of transitRoutes.values()) {
     const fwdStart = route.forwardStops.findIndex((s) => normStop(s.name) === startNorm);
@@ -1217,118 +1559,49 @@ app.get('/api/search', async (req, res) => {
           mlAnomalyType: trip.activeMlAlert || 'NORMAL',
           remainingMetersToPickup: remainingMeters,
           passengerJourneyMeters: Math.round(passengerJourneyMeters),
-          crowdLevel: trip.crowdLevel || 'SEATS',
           telemetrySource: trip.telemetrySource || 'CONDUCTOR_GPS',
           currentLat: trip.currentLat,
           currentLng: trip.currentLng,
         });
-      } else if (trip.continuousProgress > startIdx + 0.15 && trip.continuousProgress < endIdx - 0.1) {
-        const stopsPast = trip.continuousProgress - startIdx;
-        if (stopsPast <= 2.5) {
-          const distPastMeters = Math.round(
-            calculateHaversineDistance(
-              orderedStops[startIdx].lat,
-              orderedStops[startIdx].lng,
-              trip.currentLat,
-              trip.currentLng
-            )
-          );
-
-          if (distPastMeters <= 1200) {
-            const passedMinutesAgo = Math.max(1, Math.round(distPastMeters / 300));
-            recentlyPassedBuses.push({
-              matchType: 'RECENTLY_PASSED',
-              callSign: trip.callSign,
-              corridorId: trip.corridorId,
-              corridorName: route.corridorName,
-              direction: trip.direction,
-              orderedStopNames: orderedStops.map((s) => s.name),
-              currentStop: orderedStops[currentIdx].name,
-              nextStop: orderedStops[nextIdx].name,
-              pickupStop: orderedStops[startIdx].name,
-              destinationStop: orderedStops[endIdx].name,
-              passedStopsAgo: Math.max(1, Math.round(stopsPast)),
-              passedMetersAgo: distPastMeters,
-              passedMinutesAgo,
-              catchableAdvice: `Passed ${orderedStops[startIdx].name} ~${passedMinutesAgo} min ago (${distPastMeters}m ahead). Heading toward ${orderedStops[nextIdx].name}.`,
-              passengerJourneyMeters: Math.round(passengerJourneyMeters),
-              crowdLevel: trip.crowdLevel || 'SEATS',
-              currentLat: trip.currentLat,
-              currentLng: trip.currentLng,
-            });
-          }
-        }
       }
     }
   }
 
   directIncomingBuses.sort((a, b) => a.etaMinutes - b.etaMinutes);
-  recentlyPassedBuses.sort((a, b) => a.passedMetersAgo - b.passedMetersAgo);
-
-  const transferSuggestions = [];
-  if (directIncomingBuses.length === 0) {
-    transitRoutes.forEach((routeA) => {
-      transitRoutes.forEach((routeB) => {
-        if (routeA.corridorId === routeB.corridorId) return;
-
-        const dirsA = [
-          { dir: 'FORWARD', stops: routeA.forwardStops },
-          { dir: 'RETURN', stops: routeA.returnStops },
-        ];
-        const dirsB = [
-          { dir: 'FORWARD', stops: routeB.forwardStops },
-          { dir: 'RETURN', stops: routeB.returnStops },
-        ];
-
-        for (const dA of dirsA) {
-          const sIdx = dA.stops.findIndex((s) => normStop(s.name) === startNorm);
-          if (sIdx === -1) continue;
-
-          for (const dB of dirsB) {
-            const eIdx = dB.stops.findIndex((s) => normStop(s.name) === endNorm);
-            if (eIdx === -1) continue;
-
-            for (let i = sIdx + 1; i < dA.stops.length; i++) {
-              const candidateInterchange = dA.stops[i];
-              const j = dB.stops.findIndex((s) => normStop(s.name) === normStop(candidateInterchange.name));
-              if (j !== -1 && j < eIdx) {
-                transferSuggestions.push({
-                  matchType: 'TRANSFER_SUGGESTION',
-                  firstLeg: {
-                    corridorId: routeA.corridorId,
-                    corridorName: routeA.corridorName,
-                    direction: dA.dir,
-                    fromStop: dA.stops[sIdx].name,
-                    alighAtStop: candidateInterchange.name,
-                  },
-                  secondLeg: {
-                    corridorId: routeB.corridorId,
-                    corridorName: routeB.corridorName,
-                    direction: dB.dir,
-                    boardAtStop: candidateInterchange.name,
-                    toStop: dB.stops[eIdx].name,
-                  },
-                  summary: `Take ${routeA.corridorName} (${dA.dir}) to ${candidateInterchange.name}, then transfer to ${routeB.corridorName} (${dB.dir}) toward ${dB.stops[eIdx].name}.`,
-                });
-                break;
-              }
-            }
-          }
-        }
-      });
-    });
-  }
-
-  return res.json({
-    buses: directIncomingBuses,
-    recentlyPassedBuses,
-    transferSuggestions,
-  });
+  return res.json({ buses: directIncomingBuses });
 });
 
 // ================================================================
 // 7. CORE TELEMETRY PROCESSOR
 // ================================================================
+
+async function checkTicketDestinationArrivals(trip) {
+  try {
+    const res = await pool.query(
+      `UPDATE digital_tickets
+       SET destination_reached_at = NOW(),
+           expires_at = LEAST(expires_at, NOW() + INTERVAL '5 minutes')
+       WHERE bus_id = $1
+         AND status IN ('ACTIVE', 'VERIFIED')
+         AND destination_reached_at IS NULL
+         AND to_stop_index <= $2
+       RETURNING ticket_number, expires_at`,
+      [trip.callSign, Math.floor(trip.continuousProgress + 0.15)]
+    );
+
+    if (res.rows.length > 0) {
+      for (const row of res.rows) {
+        io.emit('ticket:destination_reached', {
+          ticketNumber: row.ticket_number,
+          busId: trip.callSign,
+          expiresAt: row.expires_at,
+        });
+      }
+    }
+  } catch (err) {
+    console.error('[TICKET ARRIVAL CHECK ERROR]', err.message);
+  }
+}
 
 function processBusTelemetryUpdate(trip, rawLat, rawLng, rawSpeed, sourceLabel = 'CONDUCTOR_GPS') {
   const route = transitRoutes.get(trip.corridorId) || transitRoutes.values().next().value;
@@ -1455,7 +1728,6 @@ function processBusTelemetryUpdate(trip, rawLat, rawLng, rawSpeed, sourceLabel =
     nextStopName: updatedStops[Math.min(updatedStops.length - 1, trip.currentStopIndex + 1)]?.name || '',
     progress: trip.continuousProgress,
     hasReachedOrigin: trip.hasReachedOrigin,
-    crowdLevel: trip.crowdLevel,
     mlAnomalyType: trip.activeMlAlert || 'NORMAL',
     telemetrySource: trip.telemetrySource,
     orderedStops: updatedStops.map((s) => ({ name: s.name, lat: s.lat, lng: s.lng })),
@@ -1464,7 +1736,7 @@ function processBusTelemetryUpdate(trip, rawLat, rawLng, rawSpeed, sourceLabel =
   runMlAnomalyCheck(trip, snapped.offRouteMeters);
   evaluateCorridorHeadway(trip);
   trackStopDwellAndSurge(trip, orderedStops);
-  evaluateInterchangeConnections(trip, orderedStops);
+  checkTicketDestinationArrivals(trip);
 
   const logNow = Date.now();
   if (logNow - (trip.lastTelemetryLogAt || 0) >= 10000) {
@@ -1510,7 +1782,6 @@ function trackStopDwellAndSurge(trip, orderedStops) {
     if (dwellSeconds >= 10 && dwellSeconds <= 600) {
       postToMlEngine('/train/dwell', {
         stop_name: stopName,
-        crowd_level: trip.crowdLevel || 'SEATS',
         dwell_seconds: dwellSeconds,
       }).then((resData) => {
         if (resData?.is_surge) {
@@ -1522,53 +1793,6 @@ function trackStopDwellAndSurge(trip, orderedStops) {
             extraDelayMin: resData.extra_delay_min || 1,
           });
         }
-      });
-    }
-  }
-}
-
-function evaluateInterchangeConnections(arrivingTrip, orderedStops) {
-  const now = Date.now();
-  if (now - (arrivingTrip.lastTransferCheckAt || 0) < 20000) return;
-  arrivingTrip.lastTransferCheckAt = now;
-
-  const nextStop = orderedStops[Math.min(orderedStops.length - 1, arrivingTrip.currentStopIndex + 1)];
-  if (!nextStop) return;
-
-  const distToHub = calculateHaversineDistance(
-    arrivingTrip.currentLat,
-    arrivingTrip.currentLng,
-    nextStop.lat,
-    nextStop.lng
-  );
-  if (distToHub > 350 || distToHub < 40) return;
-
-  const hubNorm = normStop(nextStop.name);
-
-  for (const otherTrip of activeTrips.values()) {
-    if (
-      otherTrip.status !== 'ACTIVE' ||
-      otherTrip.callSign === arrivingTrip.callSign ||
-      otherTrip.corridorId === arrivingTrip.corridorId
-    ) {
-      continue;
-    }
-
-    const otherRoute = transitRoutes.get(otherTrip.corridorId);
-    if (!otherRoute) continue;
-
-    const otherStops = otherTrip.direction === 'FORWARD' ? otherRoute.forwardStops : otherRoute.returnStops;
-    const otherCurrentStop = otherStops[otherTrip.currentStopIndex];
-    if (!otherCurrentStop || normStop(otherCurrentStop.name) !== hubNorm) continue;
-
-    if (otherTrip.speed < 5.0 && otherTrip.socketId) {
-      io.to(otherTrip.socketId).emit('conductor:transfer_hold', {
-        callSign: otherTrip.callSign,
-        hubStop: nextStop.name,
-        arrivingCallSign: arrivingTrip.callSign,
-        arrivingDistanceMeters: Math.round(distToHub),
-        holdSeconds: 45,
-        message: `Transfer Sync: ${arrivingTrip.callSign} is ${Math.round(distToHub)}m from ${nextStop.name}. Hold 45s for connecting passengers.`,
       });
     }
   }
@@ -1701,7 +1925,6 @@ io.on('connection', (socket) => {
         currentLat: originStop.lat,
         currentLng: originStop.lng,
         speed: 0,
-        crowdLevel: 'SEATS',
         status: 'ACTIVE',
         hasReachedOrigin: false,
         isDetourActive: false,
@@ -1769,17 +1992,6 @@ io.on('connection', (socket) => {
     processBusTelemetryUpdate(trip, targetStop.lat, targetStop.lng, 15, 'CONDUCTOR_MANUAL_CHECKIN');
   });
 
-  socket.on('conductor:crowd_status', (data) => {
-    const { callSign, crowdLevel, token } = data || {};
-    if (!verifyConductorToken(token, callSign)) return;
-    const trip = activeTrips.get(callSign);
-    if (!trip || !['SEATS', 'STANDING', 'FULL'].includes(crowdLevel)) return;
-
-    trip.crowdLevel = crowdLevel;
-    io.emit('bus:crowd_updated', { callSign, crowdLevel });
-    syncTripSnapshotToCloud(trip, true);
-  });
-
   socket.on('conductor:set_diversion', (data) => {
     const { callSign, profileCode, token } = data || {};
     if (!verifyConductorToken(token, callSign)) return;
@@ -1829,16 +2041,6 @@ io.on('connection', (socket) => {
     const distFromBus = calculateHaversineDistance(lat, lng, trip.currentLat, trip.currentLng);
     if (distFromBus > 150) return;
 
-    if (distFromBus <= 120 && !socket.data?.promptedOnboardFor?.has(callSign)) {
-      socket.data.promptedOnboardFor = socket.data.promptedOnboardFor || new Set();
-      socket.data.promptedOnboardFor.add(callSign);
-      socket.emit('passenger:confirm_onboard', {
-        callSign,
-        distanceMeters: Math.round(distFromBus),
-        currentCrowdLevel: trip.crowdLevel || 'SEATS',
-      });
-    }
-
     if (!passengerCrowdBeacons.has(callSign)) {
       passengerCrowdBeacons.set(callSign, new Map());
     }
@@ -1855,52 +2057,6 @@ io.on('connection', (socket) => {
       if (fused) {
         processBusTelemetryUpdate(trip, fused.lat, fused.lng, fused.speed, 'PASSENGER_CROWDSOURCED');
       }
-    }
-  });
-
-  socket.on('passenger:crowd_vote', (data) => {
-    const { callSign, crowdLevel, lat, lng } = data || {};
-    if (!callSign || !['SEATS', 'STANDING', 'FULL'].includes(crowdLevel)) return;
-
-    const trip = activeTrips.get(callSign);
-    if (!trip || trip.status !== 'ACTIVE') return;
-
-    if (typeof lat === 'number' && typeof lng === 'number') {
-      const dist = calculateHaversineDistance(lat, lng, trip.currentLat, trip.currentLng);
-      if (dist > 180) return;
-    }
-
-    const now = Date.now();
-    trip.passengerCrowdVotes = trip.passengerCrowdVotes || new Map();
-    trip.passengerCrowdVotes.set(socket.id, { level: crowdLevel, updatedAt: now });
-
-    const tally = { SEATS: 0, STANDING: 0, FULL: 0 };
-    for (const [sid, vote] of trip.passengerCrowdVotes.entries()) {
-      if (now - vote.updatedAt > 10 * 60 * 1000) {
-        trip.passengerCrowdVotes.delete(sid);
-      } else {
-        tally[vote.level] = (tally[vote.level] || 0) + 1;
-      }
-    }
-
-    let winningLevel = trip.crowdLevel;
-    let maxVotes = 0;
-    for (const [lvl, count] of Object.entries(tally)) {
-      if (count > maxVotes) {
-        maxVotes = count;
-        winningLevel = lvl;
-      }
-    }
-
-    if (maxVotes >= 1 && winningLevel !== trip.crowdLevel) {
-      trip.crowdLevel = winningLevel;
-      io.emit('bus:crowd_updated', {
-        callSign,
-        crowdLevel: winningLevel,
-        source: 'PASSENGER_CONSENSUS',
-        voteCount: maxVotes,
-      });
-      syncTripSnapshotToCloud(trip, true);
     }
   });
 
@@ -1927,7 +2083,6 @@ io.on('connection', (socket) => {
       nextStopName: updatedStops[Math.min(updatedStops.length - 1, trip.currentStopIndex + 1)]?.name || '',
       progress: trip.continuousProgress,
       hasReachedOrigin: trip.hasReachedOrigin,
-      crowdLevel: trip.crowdLevel,
       mlAnomalyType: trip.activeMlAlert || 'NORMAL',
       telemetrySource: trip.telemetrySource,
       orderedStops: updatedStops.map((s) => ({ name: s.name, lat: s.lat, lng: s.lng })),
@@ -1942,7 +2097,7 @@ io.on('connection', (socket) => {
 });
 
 // ================================================================
-// 8B. HEARTBEAT WATCHDOG & MEMORY CLEANUP (30s TICK)
+// 8B. HEARTBEAT WATCHDOG, TICKET EXPIRY & CLEANUP (30s TICK)
 // ================================================================
 
 const WEAK_LINK_THRESHOLD_MS = 90 * 1000;
@@ -1979,8 +2134,20 @@ setInterval(async () => {
     }
   }
 
-  for (const [code, ticket] of issuedDigitalTickets.entries()) {
-    if (now > ticket.expiresAt) issuedDigitalTickets.delete(code);
+  // Expire digital tickets & notify conductor apps so expired tickets vanish live
+  try {
+    const expiredRes = await pool.query(
+      `UPDATE digital_tickets
+       SET status = 'EXPIRED'
+       WHERE status IN ('ACTIVE', 'VERIFIED') AND expires_at <= NOW()
+       RETURNING bus_id`
+    );
+    const affectedBuses = new Set(expiredRes.rows.map((r) => r.bus_id));
+    for (const busId of affectedBuses) {
+      await emitActiveTicketsForBus(busId);
+    }
+  } catch (err) {
+    console.error('[TICKET EXPIRY SWEEP ERROR]', err.message);
   }
 
   for (const [key, timestamps] of httpRateStore.entries()) {
